@@ -1,0 +1,71 @@
+name: image
+
+# One image, built from this repo at a known commit:
+#   ghcr.io/rockerboo/boo-sd-scripts:latest        (+ :<sha>)
+#
+# The stack is whatever `uv.lock` pins, installed on the base image as published. Nothing is
+# upgraded during the build: a training result has to be reproducible, and an image that silently
+# moves torch or transformers versions between builds is how that stops being true.
+#
+# Runpod never builds anything itself; it pulls this tag.
+
+on:
+  push:
+    branches: [main, moss-image-trainer, tdm-extension]
+    paths:
+      - "pyproject.toml"
+      - "uv.lock"
+      - "sd-scripts"
+      - "src/**"
+      - "docker/**"
+      - ".github/workflows/image.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE: ghcr.io/${{ github.repository_owner }}/boo-sd-scripts
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      # Provenance: the submodule ref is read here, not in the image. Inside the image
+      # sd-scripts/.git is a gitfile pointing outside the submodule directory, so it cannot exist.
+      - name: Record sd-scripts ref
+        id: sd
+        run: |
+          git -C sd-scripts log -1 --format='%h %s'
+          echo "version=$(git -C sd-scripts describe --tags --always)" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/Dockerfile
+          push: true
+          tags: |
+            ${{ env.IMAGE }}:latest
+            ${{ env.IMAGE }}:${{ github.sha }}
+          build-args: |
+            CUDA_EXTRA=cu130
+            SD_SCRIPTS_VERSION=${{ steps.sd.outputs.version }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          provenance: true
+          sbom: true
