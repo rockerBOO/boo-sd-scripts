@@ -1,0 +1,21 @@
+{
+  "tests": [
+    {
+      "name": "health",
+      "input": {
+        "health": true
+      },
+      "timeout": 600000
+    }
+  ],
+  "config": {
+    "gpuTypeId": "NVIDIA L40S",
+    "gpuCount": 1,
+    "env": [
+      {
+        "key": "HF_HOME",
+        "value": "/workspace/.cache/huggingface"
+      }
+    ]
+  }
+}

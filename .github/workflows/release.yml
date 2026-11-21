@@ -1,0 +1,49 @@
+name: release
+
+# Runpod's Hub indexes GitHub *releases*, not commits ("create a new GitHub release... the Hub
+# listing will be automatically indexed and built"). Tagging is therefore the versioning step that
+# makes a build publishable; nothing here talks to Runpod, submission stays a manual console step.
+#
+#   git tag v0.2.0 && git push origin v0.2.0
+#
+# The release body records what the image is pinned to, because "which sd-scripts is in the LoRA
+# run" is the question that comes up months later.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "existing tag to create a release for"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 0
+
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -eu
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "release $TAG already exists"
+            exit 0
+          fi
+          sd=$(git -C sd-scripts describe --tags --always)
+          sha=$(git rev-parse --short HEAD)
+          cat > notes.md <<EOF
+          sd-scripts: $sd
+          image: ghcr.io/rockerboo/boo-sd-scripts:$sha (and :$sha-worker for the Serverless variant)
+          EOF
+          gh release create "$TAG" --title "$TAG" --notes-file notes.md --verify-tag
