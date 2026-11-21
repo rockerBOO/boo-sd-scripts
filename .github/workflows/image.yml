@@ -27,7 +27,9 @@ permissions:
 
 env:
   REGISTRY: ghcr.io
-  IMAGE: ghcr.io/${{ github.repository_owner }}/boo-sd-scripts
+  # Hardcoded lowercase: registry names must be lowercase and the owner (rockerBOO) is not.
+  # GHCR owner paths are case-insensitive, so this resolves to the same account.
+  IMAGE: ghcr.io/rockerboo/boo-sd-scripts
 
 jobs:
   build:
