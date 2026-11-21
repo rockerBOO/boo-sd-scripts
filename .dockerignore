@@ -1,0 +1,10 @@
+# Keep the build context small and free of things that only exist on a workstation.
+.venv/
+.git/
+sd-scripts/.git
+.claude/
+.pytest_cache/
+.ruff_cache/
+.playwright-mcp/
+tests/
+*.png
