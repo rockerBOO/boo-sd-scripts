@@ -2,6 +2,9 @@
 
 The trainer supplies the two noise-level draws (it owns the timestep sampler) and computes the generation loss from
 `SelfFlowOutput.pred` (it owns the target convention and loss weighting). Everything in between happens here.
+
+Noise levels differ per token, so the trainer should weight the generation loss per token from
+`SelfFlowOutput.sigma_tokens` ([B, N]), not from the per-sample `sigma_student`.
 """
 
 import dataclasses
@@ -71,7 +74,10 @@ class SelfFlowOutput:
     pred: Tensor  # student prediction for the mixed-noise input
     rep_loss: Tensor | None  # scalar L_rep, None when gamma is 0
     gamma: float  # effective gamma for this step
-    sigma_student: Tensor  # [B] the noisier level of each sample (for loss weighting)
+    # [B] the noisier of the two sigma draws per sample, i.e. the level of the unmasked tokens. NOT the noise level of
+    # every token (masked tokens sit at the cleaner level): weight the loss from `sigma_tokens` instead.
+    sigma_student: Tensor
+    sigma_tokens: Tensor  # [B, N] per-token sigma the student forward received (after any mismatch); use for loss weighting
     metrics: dict[str, float]
 
 
@@ -127,7 +133,9 @@ class SelfFlowStep:
 
         if gamma <= 0.0:
             pred, _ = adapter.forward(x_mixed, sigma_tokens, cond, None)
-            return SelfFlowOutput(pred, None, 0.0, sigma_max, metrics)
+            return SelfFlowOutput(
+                pred=pred, rep_loss=None, gamma=0.0, sigma_student=sigma_max, sigma_tokens=sigma_tokens, metrics=metrics
+            )
 
         x_clean = schedule.noisy_input(latents, noise, sigma_min)
         with teacher_weights(), torch.no_grad():
@@ -160,4 +168,6 @@ class SelfFlowStep:
             if (loss_mask & corrupted).any():
                 metrics["self_flow/rep_corrupted"] = losses.masked_mean(detached, loss_mask & corrupted).item()
 
-        return SelfFlowOutput(pred, rep_loss, gamma, sigma_max, metrics)
+        return SelfFlowOutput(
+            pred=pred, rep_loss=rep_loss, gamma=gamma, sigma_student=sigma_max, sigma_tokens=sigma_tokens, metrics=metrics
+        )

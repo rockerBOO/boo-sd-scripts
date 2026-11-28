@@ -82,6 +82,16 @@ def test_teacher_then_student_forward():
     assert out.pred.shape == latents.shape and out.pred.requires_grad
     # each student token is conditioned on its true level: sigma_min or sigma_max of its sample
     assert ((student["sigma"] == lo[:, None]) | (student["sigma"] == hi[:, None])).all()
+    assert out.sigma_tokens.shape == (4, 16)
+    assert out.sigma_tokens is student["sigma"]
+
+
+def test_student_input_agrees_with_its_sigma_map():
+    out, adapter, _, (latents, noise, _, _) = _run(SelfFlowConfig(mask_ratio=0.4))
+    student = adapter.calls[-1]
+    s = out.sigma_tokens.view(4, 1, 4, 4)
+    assert torch.allclose(student["x"], (1 - s) * latents + s * noise)
+    assert out.sigma_tokens.unique().numel() > 1  # the map really is per token
 
 
 def test_rep_loss_trains_projection_and_student_only():
@@ -95,6 +105,8 @@ def test_gamma_zero_skips_the_teacher():
     out, adapter, _, _ = _run(SelfFlowConfig(gamma=0.0))
     assert len(adapter.calls) == 1 and adapter.calls[0]["layer"] is None
     assert out.rep_loss is None and out.gamma == 0.0
+    assert out.sigma_tokens.shape == (4, 16)
+    assert out.sigma_tokens is adapter.calls[0]["sigma"]
 
 
 def test_gamma_warmup_at_step_zero_skips_the_teacher():
