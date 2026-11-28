@@ -1,0 +1,147 @@
+# Self-Flow
+
+Self-supervised flow matching for MOSS-Image LoRA training: the model learns to predict the features of a cleaner
+view of the image from a view with mixed noise levels, alongside the usual flow matching loss. No external encoder.
+
+- Paper: Chefer, Esser, Lorenz, Podell, Raja, Tong, Torralba, Rombach. *Self-Supervised Flow Matching for Scalable
+  Multi-Modal Synthesis*. [arXiv:2603.06507](https://arxiv.org/abs/2603.06507)
+- Project page: [bfl.ai/research/self-flow](https://bfl.ai/research/self-flow)
+
+## How it works
+
+Each step draws two noise levels per image. A random subset of tokens (the mask) is noised at the cleaner level and
+the rest at the noisier level, and every token is conditioned on its own noise level. An EMA copy of the LoRA (the
+teacher) sees the image uniformly at the cleaner level. The loss is
+
+    L = L_gen + gamma * L_rep
+
+where `L_gen` is flow matching on the mixed-noise input and `L_rep` is the negative cosine similarity between the
+student's features at block `l` (through a projection head) and the teacher's features at a deeper block `k`.
+
+## Usage
+
+```bash
+accelerate launch src/boo_sd_scripts/self_flow/moss_image_train_network_self_flow.py \
+    --network_module boo_sd_scripts.self_flow.self_flow_network \
+    --self_flow_gamma 0.8 \
+    --self_flow_mask_ratio 0.25 \
+    --self_flow_ema_decay 0.999 \
+    <...normal MOSS-Image LoRA training args...>
+```
+
+Every flag of `moss_image_train_network.py` still works, as do the `--log_grad_metrics*` options.
+
+Each save writes three files:
+
+| File | Content |
+| --- | --- |
+| `<name>.safetensors` | the student LoRA, a plain LoRA file |
+| `<name>-ema.safetensors` | the EMA (teacher) LoRA: usually the one to use |
+| `<name>-proj.safetensors` | the projection head: only needed to resume |
+
+Sample images during training are generated with the EMA weights. Validation loss is plain flow matching (no
+masking, no teacher), so it can be compared with a plain LoRA run.
+
+## Flags
+
+| Flag | Default | Meaning |
+| --- | --- | --- |
+| `--self_flow_gamma` | `0.8` | weight of `L_rep`; `0` disables it and skips the teacher forward |
+| `--self_flow_gamma_warmup_steps` | `0` | ramp gamma linearly from 0 over this many optimizer steps |
+| `--self_flow_mask_ratio` | `0.25` | mask ratio `R_M`, in `[0, 0.5]`; `0` disables masking |
+| `--self_flow_ema_decay` | `0.999` | teacher EMA decay |
+| `--self_flow_student_layer` | `int(0.3 * blocks)` = 12 | block of the student features (`l`) |
+| `--self_flow_teacher_layer` | `int(0.7 * blocks)` = 29 | block of the teacher features (`k`), must be greater than `l` |
+| `--self_flow_rep_loss` | `cosine` | `cosine` or `l1` |
+| `--self_flow_second_timestep_gap` | none | keep the second noise level within this gap below the first |
+| `--self_flow_mismatch_prob` | `0.0` | experimental, see below |
+| `--self_flow_mismatch_ratio` | `1.0` | experimental, see below |
+| `--self_flow_teacher_corrupt` | `none` | experimental: `noise`, `shuffle` or `drop` |
+| `--self_flow_teacher_corrupt_ratio` | `0.25` | fraction of teacher tokens corrupted |
+| `--self_flow_teacher_corrupt_scale` | `1.0` | noise std relative to the feature std (`noise` only) |
+| `--self_flow_weights_ema` | none | `-ema` file to resume the teacher from |
+| `--self_flow_weights_proj` | none | `-proj` file to resume the projection head from |
+
+To resume: `--network_weights <name>.safetensors --self_flow_weights_ema <name>-ema.safetensors
+--self_flow_weights_proj <name>-proj.safetensors`.
+
+## Experiment arms
+
+| Arm | Setting |
+| --- | --- |
+| Paper method | defaults |
+| No `L_rep` (dual-timestep scheduling only) | `--self_flow_gamma 0` |
+| No masking | `--self_flow_mask_ratio 0` |
+| Constrained second timestep (paper Fig. 11a) | `--self_flow_second_timestep_gap 0.2` |
+| L1 objective (paper Fig. 11a) | `--self_flow_rep_loss l1` |
+| Timestep mismatch | `--self_flow_mismatch_prob p --self_flow_mismatch_ratio r` |
+| Teacher corruption | `--self_flow_teacher_corrupt noise` / `shuffle` / `drop` |
+
+**Timestep mismatch.** With probability `mismatch_prob` per step, a fraction `mismatch_ratio` of the masked (cleaner)
+tokens are told the noisier timestep, so the conditioning is wrong about their noise level. This departs from the
+paper on purpose; the effect can be artistically interesting, and it degrades the method.
+
+**Teacher corruption.** A fraction of the teacher's feature tokens is corrupted before `L_rep`: `noise` adds Gaussian
+noise (a degraded target), `shuffle` permutes the selected tokens (a spatially wrong target), `drop` leaves them out of
+the loss (the control: less signal, not wrong signal).
+
+## Logged metrics
+
+`loss/gen`, `loss/rep`, and under `self_flow/`: `gamma`, `feat_cosine_sim`, `sigma_student_mean`, `sigma_teacher_mean`,
+`sigma_gap`, `actual_mask_ratio`, `mismatch_token_frac`, `corrupt_token_frac`, `rep_clean`, `rep_corrupted`,
+`ema_weight_drift`.
+
+## Memory options
+
+`--gradient_checkpointing`, `--cpu_offload_checkpointing`, `--unsloth_offload_checkpointing`, `--blocks_to_swap` and
+`--compile` are supported, with the same mutual exclusions as plain MOSS-Image training. Self-Flow adds one no-grad
+teacher forward per step, and a per-token modulation tensor of `6 * (image tokens + text tokens) * 3072` values per
+sample (about 160 MB in bf16 at 1024x1024 with 512 text tokens).
+
+The GPU-only paths are covered by opt-in tests: `uv run pytest tests/self_flow/test_gpu.py --run-gpu`.
+
+## Differences from the paper
+
+- LoRA fine-tuning: the teacher is an EMA of the LoRA weights, and the default decay is 0.999 (paper: 0.9999 at
+  pretraining scale).
+- The projection head has two layers.
+- The mask: per sample a fair coin picks `R_M` or `1 - R_M` as the masked fraction, and masked tokens are always the
+  cleaner ones. This has the same distribution as the paper's Eq. 4.
+- Text tokens are modulated with the mean of the image-token modulation (MOSS-Image is single-stream with one shared
+  modulation; the paper does not cover this case).
+- `--ip_noise_gamma` and `--dim_from_weights` are not supported (see below).
+
+## Code layout
+
+`boo_sd_scripts/self_flow/core/` is the method itself in pure torch, with no sd-scripts imports, so it can be shared
+with other trainers. A model plugs in through `ModelAdapter` (`moss_image_adapter.py` here); a trainer drives
+`SelfFlowStep`. `moss_image_adapter.py` re-implements the MOSS-Image forward for per-token timesteps without
+modifying sd-scripts; its tests check it against the upstream forward.
+
+## Behaviour notes and limitations
+
+- Loss weighting is per token. `SelfFlowOutput.sigma_tokens` (`[B, N]`, the sigma each token of the student input
+  actually received) drives `compute_loss_weighting_for_sd3`, so the masked (cleaner) and unmasked tokens of one sample
+  get different weights under non-constant `--weighting_scheme` values. `sigma_sqrt` gives large weights to the cleaner
+  masked tokens.
+- With per-token timesteps, text tokens receive the mean of the image-token modulation.
+- With `--compile`, the patched blocks are traced twice: once for the 3-D shared modulation and once for the 4-D
+  per-token modulation. The upstream attention code has graph breaks that plain MOSS-Image training also hits.
+- Companion files: the `-ema` and `-proj` files are written next to each LoRA save. They are not removed by
+  `--save_last_n_*` rotation and are not uploaded to Hugging Face by the upstream upload path (which only handles the
+  main file). The EMA file is saved at `--save_precision`.
+- Resume: the EMA state and the Self-Flow step counter are not part of accelerate's `--save_state`. Resuming needs
+  `--self_flow_weights_ema` (and `--self_flow_weights_proj`), and the gamma warmup restarts from step 0 on resume.
+- `--ip_noise_gamma` and `--dim_from_weights` are rejected at startup by an assertion that names the flag and the
+  reason.
+- `--blocks_to_swap`, `--unsloth_offload_checkpointing` and `--compile` are supported and covered by the opt-in GPU
+  tests (`pytest tests/self_flow/test_gpu.py --run-gpu`).
+
+## Development and testing
+
+```bash
+uv run --no-sync pytest tests/self_flow
+```
+
+Run from a git worktree whose venv editable install points at another checkout, set `PYTHONPATH=src` so the script and
+tests import this checkout's code.

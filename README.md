@@ -7,6 +7,7 @@ Training extensions for [sd-scripts](https://github.com/kohya-ss/sd-scripts), ve
 - [TDM](docs/tdm.md): Trajectory Distribution Matching, distills MOSS-Image into a low-step, guidance-distilled LoRA
 - [MOSS-Image fused kernels](docs/moss-image-fused-kernels.md): faster MOSS-Image LoRA training steps
   (`--fused_kernels --fused_lora --convrot_bucket_autotune`)
+- [Self-Flow](docs/self-flow.md): self-supervised flow matching, adds a representation loss against an EMA teacher to MOSS-Image LoRA training
 
 ## Setup
 
