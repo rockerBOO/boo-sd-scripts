@@ -101,8 +101,9 @@ loss, that is with `--self_flow_teacher_corrupt noise` or `shuffle`.
 
 `--gradient_checkpointing`, `--cpu_offload_checkpointing`, `--unsloth_offload_checkpointing`, `--blocks_to_swap` and
 `--compile` are supported, with the same mutual exclusions as plain MOSS-Image training. Self-Flow adds one no-grad
-teacher forward per step, and a per-token modulation tensor of `6 * (image tokens + text tokens) * 3072` values per
-sample (about 160 MB in bf16 at 1024x1024 with 512 text tokens).
+teacher forward per step. The per-token conditioning itself is cheap: a sample only ever has two timesteps, so the
+blocks receive the modulation of both plus one weight per token, not a modulation per token (which would be
+`6 * (image tokens + text tokens) * 3072` values per sample, about 160 MB in bf16 at 1024x1024 with 512 text tokens).
 
 The GPU-only paths (`--blocks_to_swap`, `--unsloth_offload_checkpointing`, `--compile`) are covered by opt-in tests:
 `uv run --no-sync pytest tests/self_flow/test_gpu.py --run-gpu`.
@@ -136,8 +137,8 @@ modifying sd-scripts; its tests check it against the upstream forward.
 - Gradient clipping: `--max_grad_norm` clips the LoRA and the projection head separately, so the head's gradients do
   not scale down the LoRA's (the LoRA is clipped as in a plain LoRA run). The `grad/*` metrics of `--log_grad_metrics`
   include the head; `--log_grad_metrics_per_module` reports it separately as `grad_module/rep_proj`.
-- With `--compile`, the patched blocks are traced twice: once for the 3-D shared modulation and once for the 4-D
-  per-token modulation. The upstream attention code has graph breaks that plain MOSS-Image training also hits.
+- With `--compile`, the patched blocks are traced twice: once for the 3-D shared modulation and once for the 2-D
+  packed two-level modulation. The upstream attention code has graph breaks that plain MOSS-Image training also hits.
 - Companion files: the `-ema` and `-proj` files are written next to each LoRA save. They are not removed by
   `--save_last_n_*` rotation and are not uploaded to Hugging Face by the upstream upload path (which only handles the
   main file). The EMA and `-proj` files are saved at `--save_precision`.

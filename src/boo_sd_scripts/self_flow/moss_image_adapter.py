@@ -26,22 +26,47 @@ from library.moss_image_models import moss_attention, situ_glu
 
 
 def _block_forward(self, x, rope, modulation, attn_params):
-    """`MossImageBlock._forward` with modulation [B, 6, D] (shared) or [B, 6, S, D] (per token)."""
-    if modulation.ndim == 3:
-        modulation = modulation[:, :, None]  # [B, 6, 1, D]: broadcasts over tokens like the original `[:, None]`
-    shift_a, scale_a, gate_a, shift_f, scale_f, gate_f = modulation.unbind(1)
-    y = self.norm1(x) * (1 + scale_a) + shift_a
+    """`MossImageBlock._forward` with modulation [B, 6, D] (shared), [B, 6, S, D] (per token) or the packed two-level
+    form [B, 12 * D + S] of `per_token_modulation`.
+
+    Modulation rows: 0 shift_a, 1 scale_a, 2 gate_a, 3 shift_f, 4 scale_f, 5 gate_f.
+    """
+    if modulation.ndim == 2:
+        # A token's modulation is low + weight * delta. It is never built: the weight is applied to the modulated
+        # activation instead (the same value by linearity). Autograd then keeps only [B, 1, D] and [B, S, 1] operands
+        # for the backward pass, where a per-token modulation would add several [B, S, D] tensors per block.
+        dim = x.shape[-1]
+        low = modulation[:, : 6 * dim].unflatten(1, (6, 1, dim))  # [B, 6, 1, D]
+        delta = modulation[:, 6 * dim : 12 * dim].unflatten(1, (6, 1, dim))
+        weight = modulation[:, 12 * dim :, None]  # [B, S, 1], no gradient
+
+        def scale_shift(value, scale, shift):
+            return value * (1 + low[:, scale]) + low[:, shift] + weight * (value * delta[:, scale] + delta[:, shift])
+
+        def gated(value, gate):
+            return value * low[:, gate] + weight * (value * delta[:, gate])
+    else:
+        if modulation.ndim == 3:
+            modulation = modulation[:, :, None]  # [B, 6, 1, D]: broadcasts over tokens like the original `[:, None]`
+
+        def scale_shift(value, scale, shift):
+            return value * (1 + modulation[:, scale]) + modulation[:, shift]
+
+        def gated(value, gate):
+            return value * modulation[:, gate]
+
+    y = scale_shift(self.norm1(x), 1, 0)
     dtype = self.norm1.weight.dtype
     y = y.to(dtype)
     q = self.q_norm(self.proj.q(y).unflatten(-1, (self.heads, -1)))
     k = self.k_norm(self.proj.k(y).unflatten(-1, (self.heads, -1)))
     v = self.proj.v(y).unflatten(-1, (self.heads, -1))
     del y
-    x = x + self.proj.o(moss_attention(q, k, v, rope, attn_params)) * gate_a
-    y = self.norm2(x) * (1 + scale_f) + shift_f
+    x = x + gated(self.proj.o(moss_attention(q, k, v, rope, attn_params)), 2)
+    y = scale_shift(self.norm2(x), 4, 3)
     hidden, gate = self.proj.ffn_up_gate(y.to(dtype)).chunk(2, -1)
     del y
-    return x + self.proj.ffn_down(situ_glu(hidden, gate)) * gate_f
+    return x + gated(self.proj.ffn_down(situ_glu(hidden, gate)), 5)
 
 
 def _raw_block(block):
@@ -70,7 +95,11 @@ def remove_per_token_blocks(dit: moss_image_models.MossImage) -> None:
 
 
 def per_token_modulation(
-    dit: moss_image_models.MossImage, timesteps_tokens: torch.Tensor, text_len: int, collapse_uniform: bool = True
+    dit: moss_image_models.MossImage,
+    timesteps_tokens: torch.Tensor,
+    text_len: int,
+    collapse_uniform: bool = True,
+    two_level: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Block and head modulation for a timestep per image token.
 
@@ -79,14 +108,31 @@ def per_token_modulation(
         text_len: padded text length L
         collapse_uniform: when every token of each sample has the same timestep, return the shared [B, 6, D] modulation
             (exactly what `MossImage.forward` computes, and N times smaller)
+        two_level: when every sample has at most two distinct timesteps (always true for Self-Flow), return the packed
+            form instead of one modulation per token: at batch 4 and 1024 px the per-token tensor is about 0.7 GB in bf16
     Returns:
-        mod: [B, 6, D] or [B, 6, N + L, D] (text tokens get the mean of the image-token modulation)
+        mod, one of:
+            [B, 6, D] shared
+            [B, 12 * D + N + L] packed two-level: the modulation of the lower timestep [6 * D], higher minus lower
+                [6 * D], then a weight per token (0 lower, 1 higher). A token's modulation is lower + weight * delta
+            [B, 6, N + L, D] per token
+          Text tokens get the mean of the image-token modulation (in the packed form: the mean weight).
         head: [B, 1, 2, D] or [B, N, 2, D]
     """
     batch, n_tokens = timesteps_tokens.shape
-    if collapse_uniform and bool((timesteps_tokens == timesteps_tokens[:, :1]).all()):
-        mod, head = dit.get_time_modulation(timesteps_tokens[:, 0], batch)
+    low, high = timesteps_tokens.amin(1), timesteps_tokens.amax(1)
+    if collapse_uniform and bool((low == high).all()):
+        mod, head = dit.get_time_modulation(low, batch)
         return mod, head[:, None]
+
+    is_high = timesteps_tokens == high[:, None]
+    if two_level and bool((is_high | (timesteps_tokens == low[:, None])).all()):
+        mod, head = dit.get_time_modulation(torch.cat((low, high)), 2 * batch)
+        weight = is_high.to(mod.dtype)  # [B, N]
+        weight = torch.cat((weight, weight.mean(1, keepdim=True).expand(-1, text_len)), 1)
+        packed = torch.cat((mod[:batch].flatten(1), (mod[batch:] - mod[:batch]).flatten(1), weight), 1)
+        head_weight = is_high.to(head.dtype)[:, :, None, None]
+        return packed, head[:batch, None] + head_weight * (head[batch:] - head[:batch])[:, None]
 
     mod, head = dit.get_time_modulation(timesteps_tokens.reshape(-1), batch * n_tokens)
     mod = mod.view(batch, n_tokens, 6, -1).transpose(1, 2)  # [B, 6, N, D]
@@ -102,6 +148,7 @@ def per_token_forward(
     context_mask: torch.Tensor | None = None,
     capture_layer: int | None = None,
     collapse_uniform: bool = True,
+    two_level: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """`MossImage.forward` with a timestep per image token.
 
@@ -131,8 +178,8 @@ def per_token_forward(
         raise ValueError("Each sample needs at least one valid text token.")
     text_len = context.shape[1]
 
-    mod, head = per_token_modulation(dit, timesteps_tokens, text_len, collapse_uniform)
-    if mod.ndim == 4 and not all(_is_patched(block) for block in dit.layers):
+    mod, head = per_token_modulation(dit, timesteps_tokens, text_len, collapse_uniform, two_level)
+    if mod.ndim != 3 and not all(_is_patched(block) for block in dit.layers):
         raise RuntimeError("per-token timesteps need install_per_token_blocks(dit) (before the blocks are compiled)")
 
     video = x.flatten(2).transpose(1, 2).to(dit.video_embedder.weight.dtype).contiguous()  # [B, N, C]

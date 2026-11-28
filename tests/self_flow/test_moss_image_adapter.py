@@ -83,10 +83,40 @@ def test_modulation_shapes():
     assert mod.shape == (2, 6, 64) and head.shape == (2, 1, 2, 64)
     t = t.clone()
     t[0, 0] = 100.0
-    mod, head = mia.per_token_modulation(dit, t, text_len=5)
-    assert mod.shape == (2, 6, 21, 64) and head.shape == (2, 16, 2, 64)
+    # two timesteps per sample: packed as [lower (6 * D), higher - lower (6 * D), weight per token (N + L)]
+    packed, head = mia.per_token_modulation(dit, t, text_len=5)
+    assert packed.shape == (2, 12 * 64 + 21) and head.shape == (2, 16, 2, 64)
+    mod, dense_head = mia.per_token_modulation(dit, t, text_len=5, two_level=False)
+    assert mod.shape == (2, 6, 21, 64) and dense_head.shape == (2, 16, 2, 64)
     # text tokens share the mean image-token modulation
     assert torch.allclose(mod[:, :, 16:], mod[:, :, :16].mean(2, keepdim=True).expand(-1, -1, 5, -1), atol=1e-6)
+    # the packed form expands to the per-token modulation
+    low, delta = packed[:, : 6 * 64].view(2, 6, 1, 64), packed[:, 6 * 64 : 12 * 64].view(2, 6, 1, 64)
+    assert torch.allclose(low + packed[:, 12 * 64 :, None][:, None] * delta, mod, atol=1e-5)
+    assert torch.allclose(head, dense_head, atol=1e-5)
+    # the sample whose tokens all agree has zero delta
+    assert torch.equal(delta[1], torch.zeros_like(delta[1]))
+    # more than two timesteps in a sample: one modulation per token
+    t[0, 1] = 900.0
+    mod, _ = mia.per_token_modulation(dit, t, text_len=5)
+    assert mod.shape == (2, 6, 21, 64)
+
+
+def test_two_level_forward_matches_the_per_token_forward():
+    dit = make_dit()
+    mia.install_per_token_blocks(dit)
+    x, ctx, mask = inputs()
+    t = torch.full((2, 16), 700.0)
+    t[0, :5] = 200.0
+    t[1, 3:12] = 450.0
+    x.requires_grad_(True)
+    packed, packed_features = mia.per_token_forward(dit, x, t, ctx, mask, capture_layer=1)
+    dense, dense_features = mia.per_token_forward(dit, x, t, ctx, mask, capture_layer=1, two_level=False)
+    assert torch.allclose(packed, dense, atol=1e-5)
+    assert torch.allclose(packed_features, dense_features, atol=1e-5)
+    (grad_packed,) = torch.autograd.grad(packed.sum(), x)
+    (grad_dense,) = torch.autograd.grad(dense.sum(), x)
+    assert torch.allclose(grad_packed, grad_dense, atol=1e-5)
 
 
 def test_changing_one_token_timestep_changes_the_output():
