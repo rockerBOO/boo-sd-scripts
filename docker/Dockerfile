@@ -32,7 +32,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
     UV_LINK_MODE=copy \
     UV_PROJECT_ENVIRONMENT=/opt/boo-sd-scripts/.venv \
     HF_HOME=/workspace/.cache/huggingface \
-    HF_HUB_ENABLE_HF_TRANSFER=1 \
+    HF_XET_HIGH_PERFORMANCE=1 \
     PATH=/opt/boo-sd-scripts/.venv/bin:/usr/local/bin:$PATH
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
