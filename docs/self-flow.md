@@ -29,7 +29,8 @@ accelerate launch src/boo_sd_scripts/self_flow/moss_image_train_network_self_flo
     <...normal MOSS-Image LoRA training args...>
 ```
 
-Every flag of `moss_image_train_network.py` still works, as do the `--log_grad_metrics*` options.
+Other flags of `moss_image_train_network.py` work as usual, except `--ip_noise_gamma` and `--dim_from_weights`
+(rejected) and `--show_timesteps` (not handled by this script). The `--log_grad_metrics*` options work too.
 
 Each save writes three files:
 
@@ -39,8 +40,8 @@ Each save writes three files:
 | `<name>-ema.safetensors` | the EMA (teacher) LoRA: usually the one to use |
 | `<name>-proj.safetensors` | the projection head: only needed to resume |
 
-Sample images during training are generated with the EMA weights. Validation loss is plain flow matching (no
-masking, no teacher), so it can be compared with a plain LoRA run.
+Sample images during training are generated with the EMA weights. Validation loss is plain flow matching with the
+student weights (no masking, no teacher), so it can be compared with a plain LoRA run.
 
 ## Flags
 
@@ -77,6 +78,10 @@ To resume: `--network_weights <name>.safetensors --self_flow_weights_ema <name>-
 | Timestep mismatch | `--self_flow_mismatch_prob p --self_flow_mismatch_ratio r` |
 | Teacher corruption | `--self_flow_teacher_corrupt noise` / `shuffle` / `drop` |
 
+**Constrained second timestep.** The second noise level is clamped at 0, so some teacher views (and masked student
+tokens) are fully clean. This arm is therefore incompatible with `--weighting_scheme sigma_sqrt` (infinite weight at
+sigma 0) and is rejected with it.
+
 **Timestep mismatch.** With probability `mismatch_prob` per step, a fraction `mismatch_ratio` of the masked (cleaner)
 tokens are told the noisier timestep, so the conditioning is wrong about their noise level. This departs from the
 paper on purpose; the effect can be artistically interesting, and it degrades the method.
@@ -88,8 +93,9 @@ the loss (the control: less signal, not wrong signal).
 ## Logged metrics
 
 `loss/gen`, `loss/rep`, and under `self_flow/`: `gamma`, `feat_cosine_sim`, `sigma_student_mean`, `sigma_teacher_mean`,
-`sigma_gap`, `actual_mask_ratio`, `mismatch_token_frac`, `corrupt_token_frac`, `rep_clean`, `rep_corrupted`,
-`ema_weight_drift`.
+`sigma_gap` (the largest gap in the batch), `actual_mask_ratio`, `mismatch_token_frac`, `corrupt_token_frac`,
+`rep_clean`, `rep_corrupted`, `ema_weight_drift`. `rep_corrupted` is logged only when corrupted tokens count in the
+loss, that is with `--self_flow_teacher_corrupt noise` or `shuffle`.
 
 ## Memory options
 
@@ -98,7 +104,8 @@ the loss (the control: less signal, not wrong signal).
 teacher forward per step, and a per-token modulation tensor of `6 * (image tokens + text tokens) * 3072` values per
 sample (about 160 MB in bf16 at 1024x1024 with 512 text tokens).
 
-The GPU-only paths are covered by opt-in tests: `uv run pytest tests/self_flow/test_gpu.py --run-gpu`.
+The GPU-only paths (`--blocks_to_swap`, `--unsloth_offload_checkpointing`, `--compile`) are covered by opt-in tests:
+`uv run --no-sync pytest tests/self_flow/test_gpu.py --run-gpu`.
 
 ## Differences from the paper
 
@@ -109,7 +116,8 @@ The GPU-only paths are covered by opt-in tests: `uv run pytest tests/self_flow/t
   cleaner ones. This has the same distribution as the paper's Eq. 4.
 - Text tokens are modulated with the mean of the image-token modulation (MOSS-Image is single-stream with one shared
   modulation; the paper does not cover this case).
-- `--ip_noise_gamma` and `--dim_from_weights` are not supported (see below).
+- `--ip_noise_gamma` and `--dim_from_weights` are not supported: they are rejected at startup by an assertion that
+  names the flag and the reason.
 
 ## Code layout
 
@@ -121,21 +129,25 @@ modifying sd-scripts; its tests check it against the upstream forward.
 ## Behaviour notes and limitations
 
 - Loss weighting is per token. `SelfFlowOutput.sigma_tokens` (`[B, N]`, the sigma each token of the student input
-  actually received) drives `compute_loss_weighting_for_sd3`, so the masked (cleaner) and unmasked tokens of one sample
+  was conditioned on) drives `compute_loss_weighting_for_sd3`, so the masked (cleaner) and unmasked tokens of one sample
   get different weights under non-constant `--weighting_scheme` values. `sigma_sqrt` gives large weights to the cleaner
-  masked tokens.
-- With per-token timesteps, text tokens receive the mean of the image-token modulation.
+  masked tokens. Under timestep mismatch this is the told (wrong) level for mismatched tokens, so their loss weight and
+  the logged timestep follow the told level, not the true noise level.
+- Gradient clipping: `--max_grad_norm` clips the LoRA and the projection head separately, so the head's gradients do
+  not scale down the LoRA's (the LoRA is clipped as in a plain LoRA run). The `grad/*` metrics of `--log_grad_metrics`
+  include the head; `--log_grad_metrics_per_module` reports it separately as `grad_module/rep_proj`.
 - With `--compile`, the patched blocks are traced twice: once for the 3-D shared modulation and once for the 4-D
   per-token modulation. The upstream attention code has graph breaks that plain MOSS-Image training also hits.
 - Companion files: the `-ema` and `-proj` files are written next to each LoRA save. They are not removed by
   `--save_last_n_*` rotation and are not uploaded to Hugging Face by the upstream upload path (which only handles the
-  main file). The EMA file is saved at `--save_precision`.
+  main file). The EMA and `-proj` files are saved at `--save_precision`.
 - Resume: the EMA state and the Self-Flow step counter are not part of accelerate's `--save_state`. Resuming needs
   `--self_flow_weights_ema` (and `--self_flow_weights_proj`), and the gamma warmup restarts from step 0 on resume.
-- `--ip_noise_gamma` and `--dim_from_weights` are rejected at startup by an assertion that names the flag and the
-  reason.
-- `--blocks_to_swap`, `--unsloth_offload_checkpointing` and `--compile` are supported and covered by the opt-in GPU
-  tests (`pytest tests/self_flow/test_gpu.py --run-gpu`).
+- `--torch_compile` (accelerate dynamo) has no effect on the Self-Flow training forwards: they call the DiT's
+  submodules directly rather than the compiled model forward. Use `--compile` (per-block) instead.
+- `--block_swap_h2d_only` is untested with Self-Flow.
+- LoRA dropout (`--network_dropout` and the `rank_dropout` / `module_dropout` network args) also applies in the
+  teacher forward (the network stays in train mode), so teacher targets are stochastic when dropout is on.
 
 ## Development and testing
 
@@ -143,5 +155,6 @@ modifying sd-scripts; its tests check it against the upstream forward.
 uv run --no-sync pytest tests/self_flow
 ```
 
-Run from a git worktree whose venv editable install points at another checkout, set `PYTHONPATH=src` so the script and
-tests import this checkout's code.
+When running from a git worktree whose venv editable install points at another checkout, set `PYTHONPATH=src`, e.g.
+`PYTHONPATH=src uv run --no-sync python src/boo_sd_scripts/self_flow/moss_image_train_network_self_flow.py ...`.
+(pytest already has `pythonpath = ["src"]` in pyproject.toml and does not need it.)
