@@ -92,6 +92,7 @@ def test_unsloth_offload_checkpointing_matches_plain():
     dit.to(DEVICE).train()
     net.to(DEVICE)
     dit.enable_gradient_checkpointing(unsloth_offload=True)
+    assert all(b.training and b.gradient_checkpointing and b.unsloth_offload_checkpointing for b in dit.layers)
     loss, grads = _self_flow_step(dit, net, checkpointing=True)
     _assert_trained(loss, grads)
     assert torch.allclose(loss, ref_loss, atol=1e-5)
@@ -105,15 +106,20 @@ def test_block_swap_matches_plain():
     dit.move_to_device_except_swap_blocks(DEVICE)
     dit.prepare_block_swap_before_forward()
     net.to(DEVICE)
+    assert dit.blocks_to_swap == 2
+    assert next(dit.layers[-1].parameters()).device.type == "cpu"  # an offloaded block
     loss, grads = _self_flow_step(dit, net)
     _assert_trained(loss, grads)
     assert torch.allclose(loss, ref_loss, atol=1e-5)
     assert all(torch.allclose(a, b, atol=1e-5) for a, b in zip(grads, ref_grads))
 
-    # a second step works after the backward (block placement is reset correctly between forwards)
+    # A second step works straight after the backward, as in the training loop: no manual reset in between (the backward
+    # hooks restore the block placement, and the next forward is the no-grad teacher).
     net.zero_grad()
-    dit.prepare_block_swap_before_forward()
-    _assert_trained(*_self_flow_step(dit, net))
+    loss, grads = _self_flow_step(dit, net)
+    _assert_trained(loss, grads)
+    assert torch.allclose(loss, ref_loss, atol=1e-5)
+    assert all(torch.allclose(a, b, atol=1e-5) for a, b in zip(grads, ref_grads))
 
 
 def test_compiled_blocks_match_plain_and_upstream_forward():
@@ -127,6 +133,7 @@ def test_compiled_blocks_match_plain_and_upstream_forward():
 
     for index in range(len(dit.layers)):  # what library.compile_utils.compile_transformer does per block
         dit.layers[index] = torch.compile(dit.layers[index])
+    assert all(isinstance(b, torch._dynamo.eval_frame.OptimizedModule) for b in dit.layers)
 
     loss, grads = _self_flow_step(dit, net)
     _assert_trained(loss, grads)

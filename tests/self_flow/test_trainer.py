@@ -35,8 +35,14 @@ class _Accelerator:
     def unwrap_model(self, model):
         return model
 
+    def __init__(self):
+        self.clip_calls = []
+
     def reduce(self, tensor, reduction="mean"):
         return tensor
+
+    def clip_grad_norm_(self, parameters, max_norm):
+        self.clip_calls.append(([id(p) for p in parameters], max_norm))
 
 
 def _args(**overrides):
@@ -56,6 +62,7 @@ def _args(**overrides):
         logit_mean=0.0,
         logit_std=1.0,
         mode_scale=1.29,
+        max_grad_norm=1.0,
         log_grad_metrics=False,
         log_grad_metrics_per_module=False,
         log_grad_metrics_block_regex=None,
@@ -131,7 +138,9 @@ def test_weighting_and_timesteps_follow_the_per_token_sigmas(monkeypatch):
     assert weighting.shape == (2, 1, 4, 4)
     assert torch.allclose(weighting, sigma_tokens.view(2, 1, 4, 4).float() ** -2.0)
     # masked and unmasked tokens of one sample sit at different noise levels, so they get different weights
-    assert all(weighting[i].unique().numel() == 2 for i in range(2))
+    # (a sample whose two draws coincide, or whose mask is empty or full, has one level: allow that, but not for both)
+    counts = [weighting[i].unique().numel() for i in range(2)]
+    assert all(c <= 2 for c in counts) and any(c == 2 for c in counts)
     assert torch.allclose(timesteps, sigma_tokens.float().mean(1) * 1000)
 
 
@@ -193,6 +202,22 @@ def test_ema_update_follows_the_optimizer_step():
     assert torch.equal(net.ema.shadow[name], before)
     trainer.on_step_start(args, accelerator, net, [None], dit, {}, torch.float32, is_train=True)
     assert torch.allclose(net.ema.shadow[name], before + 0.5)
+    assert net.optimizer_steps == 1
+
+
+def test_projection_head_is_clipped_separately_from_the_lora():
+    setup = _setup(_args(max_grad_norm=0.5))
+    trainer, accelerator, _, net, *_ = setup
+    trainer.all_reduce_network(accelerator, net)
+    assert accelerator.clip_calls == [([id(p) for p in net.rep_proj.parameters()], 0.5)]
+    assert net.optimizer_steps == 1
+
+
+def test_projection_head_is_not_clipped_without_max_grad_norm():
+    setup = _setup(_args(max_grad_norm=0.0))
+    trainer, accelerator, _, net, *_ = setup
+    trainer.all_reduce_network(accelerator, net)
+    assert accelerator.clip_calls == []
     assert net.optimizer_steps == 1
 
 
@@ -271,6 +296,10 @@ def test_validate_self_flow_args():
         sf_trainer.validate_self_flow_args(_args(dim_from_weights=True))
     with pytest.raises(AssertionError, match="ip_noise_gamma"):
         sf_trainer.validate_self_flow_args(_args(ip_noise_gamma=0.1))
+    with pytest.raises(AssertionError, match="self_flow_second_timestep_gap.*sigma_sqrt"):
+        sf_trainer.validate_self_flow_args(_args(self_flow_second_timestep_gap=0.2, weighting_scheme="sigma_sqrt"))
+    sf_trainer.validate_self_flow_args(_args(self_flow_second_timestep_gap=0.2))
+    sf_trainer.validate_self_flow_args(_args(weighting_scheme="sigma_sqrt"))
     with pytest.raises(ValueError, match="mask_ratio"):
         sf_trainer.validate_self_flow_args(_args(self_flow_mask_ratio=0.9))
 

@@ -44,6 +44,14 @@ def test_lora_named_parameters_exclude_the_head():
     assert names | {f"rep_proj.{n}" for n, _ in net.rep_proj.named_parameters()} == {n for n, _ in net.named_parameters()}
 
 
+def test_trainable_params_for_clipping_are_the_lora_only():
+    _, net = make()
+    ids = [id(p) for p in net.get_trainable_params()]
+    assert len(ids) == len(set(ids))
+    assert set(ids) == {id(p) for p in net.lora_named_parameters().values()}
+    assert not set(ids) & {id(p) for p in net.rep_proj.parameters()}
+
+
 def test_optimizer_params_include_the_head_at_the_unet_lr():
     _, net = make()
     params, descriptions = net.prepare_optimizer_params_with_multiple_te_lrs(None, 2e-4, 1e-4)

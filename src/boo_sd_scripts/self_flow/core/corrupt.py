@@ -41,7 +41,8 @@ def corrupt_teacher(
         for b in range(batch):
             index = selected[b].nonzero(as_tuple=True)[0]
             if index.numel() > 1:
-                perm = torch.randperm(index.numel(), generator=generator).to(index.device)
+                device = generator.device if generator is not None else None  # randperm needs the generator's device
+                perm = torch.randperm(index.numel(), generator=generator, device=device).to(index.device)
                 out[b, index] = features[b, index[perm]]
         return out, selected, everything
     raise ValueError(f"unknown teacher corruption mode: {mode!r} (expected one of {CORRUPT_MODES})")

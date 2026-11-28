@@ -29,6 +29,10 @@ def validate_self_flow_args(args) -> None:
     assert not getattr(args, "ip_noise_gamma", None), (
         "--ip_noise_gamma is not supported by Self-Flow training (the mixed-noise input is built without it)"
     )
+    assert not (args.self_flow_second_timestep_gap is not None and args.weighting_scheme == "sigma_sqrt"), (
+        "--self_flow_second_timestep_gap is not supported with --weighting_scheme sigma_sqrt: the gap arm can put tokens at"
+        " sigma 0, where the sigma**-2 weight is infinite"
+    )
     validate_config(config_from_args(args))
 
 
@@ -173,6 +177,8 @@ class MossImageSelfFlowTrainer(BooMossImageNetworkTrainer):
         target = noise - latents  # rectified flow: v = noise - x0
         # Tokens sit at different noise levels (masked ones at the cleaner level), so weight the loss per token: [B, 1, H, W]
         # broadcasts against the elementwise loss [B, C, H, W] in process_batch.
+        # sigma_tokens is the level each token was conditioned on: under timestep mismatch, mismatched tokens carry the told
+        # (wrong) level, so their weight and the logged timestep follow it rather than their true noise level.
         sigma_tokens = out.sigma_tokens.float()
         sigmas = sigma_tokens.view(latents.shape[0], 1, *latents.shape[2:])
         weighting = flux_train_utils.compute_loss_weighting_for_sd3(args.weighting_scheme, sigmas)
@@ -190,9 +196,14 @@ class MossImageSelfFlowTrainer(BooMossImageNetworkTrainer):
         return loss
 
     def all_reduce_network(self, accelerator, network):
-        # Called only on real optimizer steps, right before optimizer.step(): the EMA update is applied afterwards.
+        # Called only on real optimizer steps (upstream calls it under `accelerator.sync_gradients`), right before upstream's
+        # gradient clipping and optimizer.step(); the EMA update is applied afterwards.
         super().all_reduce_network(accelerator, network)
-        accelerator.unwrap_model(network).mark_optimizer_step()
+        net: SelfFlowNetwork = accelerator.unwrap_model(network)
+        if self._sf_args.max_grad_norm != 0.0:
+            # Upstream clips get_trainable_params(), which is the LoRA only: clip the projection head on its own.
+            accelerator.clip_grad_norm_(net.rep_proj.parameters(), self._sf_args.max_grad_norm)
+        net.mark_optimizer_step()
 
     def sample_images(self, accelerator, args, epoch, global_step, device, vae, tokenizer, text_encoder, unet):
         net = self._sf_network

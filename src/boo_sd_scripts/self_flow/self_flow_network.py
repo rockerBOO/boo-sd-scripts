@@ -41,6 +41,11 @@ class SelfFlowNetwork(lora_generic.LoRANetwork):
         """The LoRA parameters (everything but the projection head). Needs a prior apply_to()."""
         return {name: param for name, param in self.named_parameters() if not name.startswith(PROJ_PREFIX)}
 
+    def get_trainable_params(self):
+        """What upstream clips with --max_grad_norm: the LoRA only. The trainer clips the projection head separately, so the
+        head's gradient norm does not scale down the LoRA gradients (the LoRA is clipped as in a plain LoRA run)."""
+        return self.lora_named_parameters().values()
+
     # EMA teacher
 
     def init_ema(self, ema_file: str | None = None) -> None:
