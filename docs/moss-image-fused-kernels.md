@@ -1,244 +1,108 @@
-# MOSS-Image fused kernels: results and next steps
+# Faster MOSS-Image LoRA training: fused kernels
 
-Status as of 2026-11-28. Branch `worktree-moss-fused-kernels` (worktree `.claude/worktrees/moss-fused-kernels`), based on
-main at `1ad249b`.
+Three opt-in flags on the MOSS-Image LoRA trainer that cut the time of a training step by about half on a 16 GB card,
+use about 2.3 GB less VRAM, and leave the loss unchanged. Nothing in sd-scripts is modified.
 
-## What exists
+```bash
+accelerate launch src/boo_sd_scripts/moss_image/train_network.py <your usual moss-image options> \
+  --fused_kernels --fused_lora --convrot_bucket_autotune
+```
 
-Two opt-in flags on `src/boo_sd_scripts/moss_image/train_network.py`:
+Measurements, dead ends and open questions are in the [experiment log](moss-image-fused-kernels-log.md).
 
-- `--fused_kernels`: the elementwise chains of the 42 main DiT blocks run as Triton kernels with hand-written backward
-  (`fused_kernels.py`): RMSNorm + modulation, q/k RMSNorm + RoPE, SiTU-GLU. Needs frozen norm weights. Cannot be combined
-  with `--compile`.
-- `--fused_lora`: the LoRA update is accumulated into the original Linear output with one `addmm` (`fused_lora.py`).
-  Falls back to the normal forward when any dropout is active. Works with or without `--compile`.
+## Results
 
-Tests: `tests/moss_image/test_fused_kernels.py` (CUDA only), `tests/moss_image/test_fused_lora.py`.
+Same seed, data and config in every row: ConvRot INT8 DiT and text encoder, batch 4 at 1024 with bucketing, rank-16
+LoRA, gradient checkpointing, `--blocks_to_swap 26`, `--split_attn`, bf16, 30 steps. Time is the whole 30-step run
+divided by 30, so it includes warm-up. Loss agrees to three digits across all rows on each card.
 
-Tools in `bench/`:
+RTX 5080 (16 GB):
 
-| File | Purpose |
-|---|---|
-| `moss_block_bench.py` | single-block microbenchmark, per-chain breakdown, attention mask vs split |
-| `parse_train_log.py` | seconds per step and loss from a training log |
-| `dump_wandb_history.py` | loss / grad metrics per step, or `--stats` system metrics, from local wandb files |
-
-## Single-block benchmark
-
-One block, batch 1, 4352 tokens (4096 image + 256 text), bf16 autocast, RTX 5070 Ti, median of 20.
-
-| Variant | fwd ms | fwd+bwd ms | vs eager |
-|---|---|---|---|
-| eager | 19.86 | 48.95 | |
-| `torch.compile` | 15.03 | 37.29 | -24% |
-| fused kernels | 14.57 | 34.48 | -30% |
-| eager, rank-16 LoRA on six linears | 22.27 | 53.58 | |
-| eager + fused LoRA | 20.49 | 50.84 | -5% |
-| fused kernels, LoRA | 17.03 | 39.84 | -26% |
-| fused kernels + fused LoRA | 15.32 | 37.22 | -31% |
-
-Eager time per block (fwd+bwd ms): linears about 23, attention 10.4, q/k norm + RoPE 6.0, SiTU-GLU 5.7,
-norm + modulation 4.5, gated residual 0.5. Elementwise share: 28% forward, 33% forward+backward.
-Fused vs eager output: max abs diff 0.031 at mean magnitude 0.80 (1-2 bf16 ulps).
-
-Attention with padded captions, batch 2 (lengths 256 and 128), fwd / fwd+bwd ms: no mask 5.77 / 20.18, boolean mask
-14.73 / 60.62, `--split_attn` 6.39 / 22.36. Runs with batch > 1 should pass `--split_attn`.
-
-## Real training comparison
-
-30 steps per arm, same seed, data and config. ConvRot INT8 DiT and text encoder, batch 4 at 1024 with bucketing,
-gradient checkpointing, `--blocks_to_swap 26 --block_swap_h2d_only --use_pinned_memory_for_block_swap`, bf16, LoRA rank 16
-(`networks.lora_generic`), AdamW8bit, no Self-Flow. Deviations from the base: `split_attn = true`, `compile` set per arm,
-no sampling.
-
-| Arm | Flags | s/step (2nd half median) | Total | Peak VRAM | Tensor pipe active | DRAM active | Loss @30 |
-|---|---|---|---|---|---|---|---|
-| `eager` | none | 14.0 | 367 s | 15.4 GB | 26% | 46% | 0.509 |
-| `compile` | `--compile` | 13.0 | 361 s | 15.4 GB | 27% | 47% | 0.508 |
-| `compile_fl` | `--compile --fused_lora` | 12.0 | 335 s | 15.4 GB | 29% | 44% | 0.509 |
-| `fused` | `--fused_kernels --fused_lora` | 9.0 | 248 s | 13.0 GB | 39% | 32% | 0.508 |
-
-- `fused` is 36% faster per step than `eager` and 25% faster than `compile_fl`, with 2.4 GB less VRAM.
-- Loss agrees across arms to three digits on every step.
-- Other system means (eager / fused): SM occupancy 34% / 22%, power 232 W / 250 W, GPU utilisation 100% / 93%.
-- PCIe receive rate was roughly 0.7-0.8 GB/s in every arm (block swap traffic).
-
-Caveats: one run per arm; step times come from tqdm at 1 s resolution with bucketed batches (about +-0.5 s); peak VRAM is
-whole-GPU from nvidia-smi and includes about 1 GB of desktop. The fused arm's gain is larger than the block benchmark
-predicted and the reason is not confirmed (candidates: gradient checkpointing runs the forward twice; the other arms ran
-at the card's memory ceiling).
-
-Raw logs are kept locally (not committed).
-wandb project `moss-fused-kernels`, group `fused-kernels`, runs `fused-test-<arm>`.
-
-## Gradient-norm outliers
-
-Pre-clip `grad/norm`; typical steps are 0.01-0.04 in all arms.
-
-| Step | eager | compile | compile_fl | fused |
+| Setup | Flags | s/step | vs normal | Peak VRAM |
 |---|---|---|---|---|
-| 10 | 0.107 | 0.080 | 0.158 | 0.083 |
-| 11 | 0.017 | 0.086 | 0.021 | 0.019 |
-| 17 | 0.088 | 0.154 | 0.233 | 0.116 |
-| 25 | 0.032 | 0.034 | 0.198 | 0.033 |
+| Normal | none | 10.36 | | 14.4 GB |
+| Normal + autotune fix | `--convrot_bucket_autotune` | 8.21 | -21% | 14.4 GB |
+| Fused | `--fused_kernels --fused_lora` | 7.18 | -31% | 12.1 GB |
+| **Fused + autotune fix (recommended)** | `--fused_kernels --fused_lora --convrot_bucket_autotune` | **5.03** | **-51%** | 12.1 GB |
+| Fused + autotune fix + int8 backward | the above plus `--convrot_int8_bwd int8` | 4.63 | -55% | 12.1 GB |
 
-- Present in every arm including eager, mostly on the same steps (same batch and timestep), so not caused by the fused
-  paths. `grad/mean_norm` and `grad/max` spike in proportion.
-- Magnitude differs up to 6x between arms on the same step while loss agrees to 3-4 digits: the spikes are sensitive to
-  small numerical differences.
-- Location moves: blocks 34-36 in eager at step 10; block 0 in compile, compile_fl and fused at step 17.
-- All far below `max_grad_norm = 1.0`, so nothing was clipped.
-- Cause not investigated.
+RTX 5070 Ti (16 GB), measured before the autotune fix existed:
 
-## Metrics to add
-
-1. Latent tokens per second per step, logged to wandb (comparable across buckets and batch sizes). Headline number.
-2. Step phase timing with GPU sync: data wait, forward, backward, optimizer, block-swap transfer.
-3. Torch peak allocated and reserved memory per step (real headroom, without desktop and allocator slack).
-4. Energy per sample from wandb's `energyJoules` counter.
-5. Tensor pipeline active (up) and DRAM active (down) as hardware targets. Fused is at 39% / 32%.
-6. One-batch gradient check against eager (cosine similarity, norm ratio, fixed batch and timestep) as the correctness
-   gate for any new kernel.
-
-## Candidate speed passes
-
-1. Lower `--blocks_to_swap` on the fused arm using the freed 2.4 GB (try 26, 20, 14).
-2. Profile one fused training step to rank remaining time by kernel. Unknown so far: what the ConvRot INT8 linears do per
-   call (per-forward dequantisation would be a prime target).
-3. Explain why `--compile` gave 7% in training against 24% on a single block.
-4. Smaller kernel follow-ups if the profile supports them: fold the gated residual into neighbouring kernels; q/k/v as
-   one GEMM.
-
-Judged not worthwhile so far: hand-written GEMMs, text-refiner blocks, final norm, RoPE table, time embedding, grad
-metrics collection.
-
-## ConvRot INT8 linear path (in progress)
-
-Priority set on 2026-11-28: wall-clock speed first (time spent computing, not moving data), memory fit second. Training
-settings may be changed for experiments, with same-settings comparisons preferred.
-
-The single-block benchmark above used plain bf16 linears. The real runs use ConvRot INT8 linears
-(`sd-scripts/library/convrot_int8_utils.py`, `convrot_int8_kernels.py`), which are a different code path:
-
-- Forward, per Linear: Hadamard rotation of the input (batched matmul, group size 256), row-wise int8 quantization
-  (Triton), int8 GEMM with dequant epilogue (Triton, autotuned; not cuBLAS, not tensor cores).
-- Backward, default `--convrot_int8_bwd bf16`: transient dequantization of the whole weight (int8 -> bf16, times scale),
-  bf16 GEMM, rotation of the result. `--convrot_int8_bwd int8` reuses the int8 GEMM and quantizes the gradient.
-- q, k and v read the same tensor, so its rotation and quantization run three times per block forward.
-
-Linears were about 60% of block time with bf16 weights, so this path is the likely place for the remaining time. A rough
-check also says block swap is not dominant: fused block time x 42 blocks x batch 4, with the forward counted twice for
-gradient checkpointing, already comes to about 8.8 s of the measured 9.0 s/step. Both statements need the measurement
-below before they are trusted.
-
-Added:
-
-- `bench/convrot_linear_bench.py`: per-shape timing of the shipped path, its pieces, a plain bf16 Linear, and the two
-  backward modes, with error against fp32.
-- `moss_block_bench.py --convrot [--convrot_bwd int8] [--profile]`: the block benchmark on ConvRot INT8 linears, with a
-  GPU kernel time table.
-- Shared q/k/v input (`--fused_shared_qkv`, `fused_convrot.py`): rotate + quantize the q/k/v input once, and rotate the
-  summed gradient once in backward. Tried and removed: no measurable gain in training (table below). The code is in
-  local branch `worktree-moss-fused-kernels`, not in this history.
-- `bench/int8_bwd_fidelity.py`: LoRA gradient drift of the int8 backward mode through a stack of random-weight blocks.
-
-### Measured on a rented RTX 5080 (2026-11-28)
-
-Runpod Community pod, 16 GB, torch 2.14.1+cu130, triton 3.8.0 (same versions as the local machine). Random weights; no
-model or dataset was uploaded. All 11 GPU tests pass. Raw logs are kept locally (not committed).
-
-One Linear, 17408 rows (batch 4 x 4352 tokens), ms:
-
-| Shape | bf16 cuBLAS fwd | ConvRot fwd (rotate / quantize / int8 GEMM) | ConvRot bwd, bf16 mode | ConvRot bwd, int8 mode |
+| Setup | Flags | s/step | vs normal | Peak VRAM |
 |---|---|---|---|---|
-| q/k/v/o 3072 -> 3072 | 2.80 | 1.39 (0.33 / 0.23 / 0.93) | 3.50 | 1.87 |
-| ffn_up_gate 3072 -> 16384 | 15.07 | 5.07 (0.33 / 0.22 / 4.63) | 15.86 | 7.88 |
-| ffn_down 8192 -> 3072 | 7.36 | 3.49 (0.80 / 0.55 / 2.24) | 8.70 | 3.90 |
+| Normal | none | 12.2 | | 15.4 GB |
+| Compile | `--compile` | 12.0 | -2% | 15.4 GB |
+| Compile + fused LoRA | `--compile --fused_lora` | 11.2 | -9% | 15.4 GB |
+| Fused | `--fused_kernels --fused_lora` | 8.3 | -32% | 13.0 GB |
 
-- The int8 forward GEMM is 2-3x faster than a bf16 cuBLAS GEMM. The default backward is a bf16 GEMM (dequantizing the
-  weight costs only 0.1-0.5 ms), so backward is where the linear time is: 38.6 ms per block against 14.1 ms forward.
-- Error against the fp32 weights: 0.9% for the bf16 backward (this is the weight quantization), 1.3-1.4% for the int8
-  backward.
+Not measured yet: `--compile` on the RTX 5080, and the autotune fix on the RTX 5070 Ti. `--compile` pays its
+compilation inside these 30 steps; on steady-state steps it was about 7% faster than normal, against 36% for fused.
+All numbers are single 30-step runs.
 
-One block, batch 4, ConvRot INT8 linears, rank-16 LoRA, fwd / fwd+bwd ms:
+## Why it is faster
 
-| Variant | bwd bf16 | bwd int8 |
+A MOSS-Image block spends its time in three places: the six big matrix multiplies, attention, and the small
+per-element operations between them (normalisation, modulation, the q/k rotation, the feed-forward activation). The
+per-element operations look cheap, but each one is a separate pass that reads and writes the whole activation tensor,
+which at batch 4 and 1024 px is 17,000 rows of 3,072 values. In normal training they take about a third of the block's
+time, and the GPU spends that time moving memory, not computing.
+
+- **`--fused_kernels`** runs each chain of per-element operations as one pass over the tensor, forward and backward.
+  Fewer passes means less time, and because the backward is written by hand it keeps fewer intermediate tensors, which
+  is where the 2.3 GB of VRAM comes from.
+- **`--fused_lora`** adds the LoRA update into the layer's output in one operation, with no separate temporary.
+- **`--convrot_bucket_autotune`** fixes a cost that is easy to miss. The INT8 matrix multiply picks its fastest
+  configuration by timing six candidates the first time it sees a new input size. With bucketing and variable caption
+  lengths the size is new on almost every step, so the timing ran on almost every step: about 2.3 s of each 7.2 s step.
+  The flag makes sizes in the same power-of-two range share one result, so the timing runs a handful of times at the
+  start and never again.
+
+The hardware counters agree with this picture. On the RTX 5080, going from normal to the recommended flags:
+
+| | Normal | Recommended |
 |---|---|---|
-| eager | 55.9 / 167.1 | 56.1 / 148.8 |
-| fused kernels | 37.4 / 114.7 | 37.4 / 96.3 |
-| fused kernels + fused LoRA | 29.7 / 102.2 | 29.8 / 83.6 |
-| + shared q/k/v input | 28.7 / 100.5 | not supported yet |
+| Time the GPU's matrix (tensor) units are busy | 27% | 38% |
+| Time the GPU's memory is being read or written | 49% | 39% |
+| Energy per step | about 3050 J | about 1560 J |
 
-Without LoRA: eager 44.3 / 142.8, fused 26.0 / 91.2, fused + shared q/k/v 25.0 / 89.7.
+## What does not change
 
-GPU kernel time of the fastest bf16-backward variant (100 ms per fwd+bwd):
+- **The result.** Fused kernels differ from the normal path by one to two bf16 rounding steps; loss matches to three
+  digits on every step. The autotune fix is bit-identical: it changes which tiling the kernel uses, not what it
+  computes.
+- **Your config.** All three flags are off by default and independent of the rest of the options.
+- **sd-scripts.** The submodule is untouched; the flags patch the trainer's own objects at start-up.
 
-| Share | What |
-|---|---|
-| 40% | bf16 cuBLAS GEMMs: the backward of the six linears (plus small LoRA GEMMs) |
-| 31% | attention: flash backward 21%, forward 9%, helpers 1% |
-| 10% | int8 GEMM (forward of the six linears) |
-| 6% | the fused Triton kernels, forward and backward together |
-| 4% | bf16 elementwise adds (gradient accumulation) |
-| 1% | row-wise quantization |
-| rest | copies, addcmul, small GEMMs |
+## Flags
 
-Reading: the elementwise work that started this project is down to about 6% of block time. About 80% is now GEMM and
-attention on tensor cores. The largest single remaining lever is the backward GEMM: `--convrot_int8_bwd int8` is an
-existing sd-scripts option that cuts block fwd+bwd by 18% (about 14% of a step once the checkpointing forward is added).
-
-Gradient drift of the int8 backward, 42 random-weight blocks, 320 tokens (`int8_bwd_fidelity.py`): cosine similarity of
-the LoRA-up gradients against the bf16 backward is 0.9990 at block 0 (farthest from the loss), 0.9998 at block 41,
-0.9994 overall; norm ratio 1.001. Two runs of the bf16 backward against each other give 0.99987 at block 0. This is a
-proxy with random weights; the real check is the `fused_int8` training arm.
-
-Training arms added: `fused_int8` (`--convrot_int8_bwd int8`) and the `_bt` arms
-(`--convrot_bucket_autotune`).
-
-### Training on the RTX 5080: the int8 GEMM was re-autotuned on most steps
-
-Same config and flags as the local comparison (batch 4 at 1024 with bucketing, swap 26, split_attn, gradient
-checkpointing, 30 steps). s/step is total time over 30 steps. Loss at step 30 is 0.507 to 0.508 in every arm.
-
-| Arm | s/step | Peak VRAM |
+| Flag | What it does | Needs |
 |---|---|---|
-| eager (stock sd-scripts) | 10.36 | 14.39 GB |
-| eager + `--convrot_bucket_autotune` | 8.21 | 14.39 GB |
-| fused (`--fused_kernels --fused_lora`) | 7.18, 7.18 | 12.05 GB |
-| fused + `--fused_shared_qkv` | 7.79, 7.81 | 12.03 GB |
-| fused + `--convrot_int8_bwd int8` | 8.98, 8.93 | 12.05 GB |
-| fused + bucket autotune | 5.03 | 12.05 GB |
-| fused + shared q/k/v + bucket autotune | 5.02 | 12.03 GB |
-| fused + int8 backward + bucket autotune | 4.63 | 12.05 GB |
+| `--fused_kernels` | Fused norm + modulation, q/k norm + RoPE and SiTU-GLU in the 42 main blocks | CUDA and Triton; LoRA training (norm weights frozen); cannot be combined with `--compile` |
+| `--fused_lora` | One-operation LoRA update on DiT LoRA modules | Modules with any dropout active fall back to the normal forward |
+| `--convrot_bucket_autotune` | Tunes the INT8 matrix multiply once per power-of-two range of rows | Only has an effect with a ConvRot INT8 checkpoint; works with or without the other flags |
 
-Two values = the arm run twice, the second time in reverse order, to rule out a run-order effect.
+Related options that already exist in sd-scripts:
 
-Without the bucketing flag, shared q/k/v and the int8 backward were slower in training although the block benchmark
-had them faster. Cause: the int8 GEMM kernels in `convrot_int8_kernels.py` use `triton.autotune(key=["m", "n", "k"])`.
-`m` is batch x tokens, which changes with the bucket and the text length, so nearly every step sees new keys and
-re-times all six tile configurations for each Linear shape. With `TRITON_PRINT_AUTOTUNING=1` over 8 steps: fused spent
-18.3 s of 58 s in autotuning (21 keys), fused with the int8 backward 38.5 s of 72 s (42 keys, the backward adds three
-shapes). The block benchmark uses one fixed shape and never pays this.
+- `--split_attn`: use it whenever the batch size is above 1. Without it, padded captions make attention about three
+  times slower.
+- `--convrot_int8_bwd int8`: also runs the backward matrix multiplies in INT8. It was 8% faster again in the table
+  above, but it quantises gradients. Over 30 steps the loss is the same and a random-weight check gives a gradient
+  cosine similarity of 0.9994 against the default; it has not been checked on a full training run, so it is not part
+  of the recommendation.
 
-`--convrot_bucket_autotune` (`int8_autotune.py`) replaces the tuners' cache with one that rounds `m` up to a power of
-two, so tuning happens once per range. Output is bit-identical (integer accumulation; tested). Nothing in `sd-scripts/`
-is edited. Results: 30% less time per step for fused, 21% for stock eager; the int8 backward becomes the fastest arm
-(8% under fused); shared q/k/v shows no measurable gain in training. Stock to best arm on this card: 10.36 to 4.63
-s/step. An upstream fix in sd-scripts (bucketed key, or `cache_results=True`) would help every ConvRot INT8 user.
+## Compared with `--compile`
 
-Not explained: why shared q/k/v was 9% slower than fused before the flag, with the same kernel and shapes. It was
-removed from the branch after these runs.
+`--compile` and `--fused_kernels` cannot be used together, so it is one or the other. In these runs compile gave a
+small gain (about 7% on steady-state steps) and paid a compilation delay at the start; fused kernels gave about 36%
+with no warm-up beyond the first step and lower VRAM. `--fused_lora` and `--convrot_bucket_autotune` both work with
+`--compile` if you prefer to stay on it.
 
-Recommended flags for a ConvRot INT8 MOSS-Image LoRA run: `--fused_kernels --fused_lora --convrot_bucket_autotune`,
-plus `--convrot_int8_bwd int8` once its quality is checked on a longer run.
+## Limits
 
-## Open items
-
-- Rerun the bucketed arms locally on the RTX 5070 Ti (the local table above predates the flag).
-- Persist the bucketed autotune table to disk (saves an estimated 5 to 15 s per run, not per step).
-- Quality check of `--convrot_int8_bwd int8` on a longer run (30 steps only shows equal loss).
-- Why the fused gain in training exceeds the block benchmark.
-- Cause of the gradient-norm outliers.
-- Repeat runs for variance; current numbers are single runs.
-- `tests/test_sd_scripts_path.py::test_default_path_is_repo_submodule` fails in this worktree only because the submodule
-  is not checked out there.
+- Only the 42 main DiT blocks are fused; the text-refiner blocks and the final layer run as before.
+- Full fine-tuning is not supported by `--fused_kernels` (it needs the norm weights frozen).
+- Measured on two 16 GB cards with block swap. Cards with more memory, other batch sizes and other resolutions have not
+  been measured.
+- The lower VRAM use should allow a smaller `--blocks_to_swap`; this has not been tried.
+- The GPU tests (`tests/moss_image/test_fused_kernels.py`, `test_int8_autotune.py`) need a CUDA card and are skipped in
+  CI.
