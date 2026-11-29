@@ -101,6 +101,7 @@ dev = [
 [tool.pytest.ini_options]
 pythonpath = ["src"]
 testpaths = ["tests"]
+markers = ["gpu: needs a CUDA device; skipped unless pytest runs with --run-gpu"]
 
 [tool.ruff]
 line-length = 132
