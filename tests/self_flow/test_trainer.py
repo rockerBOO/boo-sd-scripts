@@ -296,6 +296,8 @@ def test_validate_self_flow_args():
         sf_trainer.validate_self_flow_args(_args(dim_from_weights=True))
     with pytest.raises(AssertionError, match="ip_noise_gamma"):
         sf_trainer.validate_self_flow_args(_args(ip_noise_gamma=0.1))
+    with pytest.raises(AssertionError, match="fused_kernels"):
+        sf_trainer.validate_self_flow_args(_args(fused_kernels=True))
     with pytest.raises(AssertionError, match="self_flow_second_timestep_gap.*sigma_sqrt"):
         sf_trainer.validate_self_flow_args(_args(self_flow_second_timestep_gap=0.2, weighting_scheme="sigma_sqrt"))
     sf_trainer.validate_self_flow_args(_args(self_flow_second_timestep_gap=0.2))

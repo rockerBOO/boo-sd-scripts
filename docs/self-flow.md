@@ -29,8 +29,9 @@ accelerate launch src/boo_sd_scripts/self_flow/moss_image_train_network_self_flo
     <...normal MOSS-Image LoRA training args...>
 ```
 
-Other flags of `moss_image_train_network.py` work as usual, except `--ip_noise_gamma` and `--dim_from_weights`
-(rejected) and `--show_timesteps` (not handled by this script). The `--log_grad_metrics*` options work too.
+Other flags of `moss_image_train_network.py` work as usual, except `--ip_noise_gamma`, `--dim_from_weights` and
+`--fused_kernels` (rejected) and `--show_timesteps` (not handled by this script). The `--log_grad_metrics*` options work
+too.
 
 Each save writes three files:
 
@@ -119,6 +120,8 @@ The GPU-only paths (`--blocks_to_swap`, `--unsloth_offload_checkpointing`, `--co
   modulation; the paper does not cover this case).
 - `--ip_noise_gamma` and `--dim_from_weights` are not supported: they are rejected at startup by an assertion that
   names the flag and the reason.
+- `--fused_kernels` is rejected at startup: it replaces the per-token block forward that Self-Flow installs. Use
+  `--compile`. `--fused_lora` and `--convrot_bucket_autotune` are untested with Self-Flow.
 
 ## Code layout
 
