@@ -29,16 +29,15 @@ accelerate launch src/boo_sd_scripts/self_flow/moss_image_train_network_self_flo
     <...normal MOSS-Image LoRA training args...>
 ```
 
-Other flags of `moss_image_train_network.py` work as usual, except `--ip_noise_gamma`, `--dim_from_weights` and
-`--fused_kernels` (rejected) and `--show_timesteps` (not handled by this script). The `--log_grad_metrics*` options work
-too.
+Other flags of `moss_image_train_network.py` work as usual, except `--ip_noise_gamma` and `--dim_from_weights`
+(rejected) and `--show_timesteps` (not handled by this script). The `--log_grad_metrics*` options work too.
 
 Each save writes three files:
 
 | File | Content |
 | --- | --- |
 | `<name>.safetensors` | the student LoRA, a plain LoRA file |
-| `<name>-ema.safetensors` | the EMA (teacher) LoRA: usually the one to use |
+| `<name>-ema.safetensors` | the EMA (teacher) LoRA: the smoother one, but weak after a short run (see [EMA decay and run length](#ema-decay-and-run-length)) |
 | `<name>-proj.safetensors` | the projection head: only needed to resume |
 
 Sample images during training are generated with the EMA weights. Validation loss is plain flow matching with the
@@ -51,7 +50,7 @@ student weights (no masking, no teacher), so it can be compared with a plain LoR
 | `--self_flow_gamma` | `0.8` | weight of `L_rep`; `0` disables it and skips the teacher forward |
 | `--self_flow_gamma_warmup_steps` | `0` | ramp gamma linearly from 0 over this many optimizer steps |
 | `--self_flow_mask_ratio` | `0.25` | mask ratio `R_M`, in `[0, 0.5]`; `0` disables masking |
-| `--self_flow_ema_decay` | `0.999` | teacher EMA decay |
+| `--self_flow_ema_decay` | `0.999` | teacher EMA decay; choose it from the run length (see below) |
 | `--self_flow_student_layer` | `int(0.3 * blocks)` = 12 | block of the student features (`l`) |
 | `--self_flow_teacher_layer` | `int(0.7 * blocks)` = 29 | block of the teacher features (`k`), must be greater than `l` |
 | `--self_flow_rep_loss` | `cosine` | `cosine` or `l1` |
@@ -66,6 +65,41 @@ student weights (no masking, no teacher), so it can be compared with a plain LoR
 
 To resume: `--network_weights <name>.safetensors --self_flow_weights_ema <name>-ema.safetensors
 --self_flow_weights_proj <name>-proj.safetensors`.
+
+## EMA decay and run length
+
+The EMA is updated once per optimizer step: `ema = decay * ema + (1 - decay) * student`. It starts as a copy of the
+LoRA at the start of training, which for a fresh LoRA has no effect (`lora_up` is zero), or of `--self_flow_weights_ema`.
+The same EMA is the teacher, the weights used for sample images, and the `-ema` file, so one decay sets all three.
+
+After `n` steps the starting value still has weight `decay^n`, and the EMA trails the student by about
+`1 / (1 - decay)` steps (the averaging window):
+
+| `--self_flow_ema_decay` | Window (steps) | Half-life (steps) | Steps until 5% of the start is left |
+| --- | --- | --- | --- |
+| `0.99` | 100 | 69 | 300 |
+| `0.995` | 200 | 139 | 600 |
+| `0.999` (default) | 1,000 | 693 | 3,000 |
+| `0.9995` | 2,000 | 1,386 | 6,000 |
+| `0.9999` (paper) | 10,000 | 6,931 | 30,000 |
+
+What this means for a run:
+
+- **Short runs give a weak EMA.** When the run is shorter than a few windows, the EMA is still mostly its start. In a
+  300-step run from a fresh LoRA at the default 0.999 (`0.999^300 = 0.74`), the `-ema` file had about a fifth of the
+  student's strength (median block weight 0.040 against 0.209; same rank structure). The sample images of such a run
+  are weak for the same reason and understate what the student has learned.
+- **Pick the decay from the run length.** For an `-ema` file near full strength at the end, keep the window well below
+  the run length. A window of 5 to 10% of the total steps is a starting point (not yet tested here): `0.99` for a few
+  hundred steps, `0.999` from about 10,000 steps.
+- **The trade-off.** A higher decay gives a smoother, slower teacher and a smoother `-ema` file that lags further
+  behind. A lower decay follows the student closely: stronger, noisier, and a teacher that differs less from the
+  student. The decay also changes training itself, because it changes the teacher.
+- **Blending after training.** The student and `-ema` files hold the same keys, and the EMA is an average of the LoRA
+  factors, so `t * student + (1 - t) * ema` on each tensor gives a file in between (the 300-step run above at
+  `t = 0.5`: median block weight 0.118). This changes the saved file only, not the teacher used in training.
+- **Resuming.** With `--self_flow_weights_ema` the EMA continues from the file. Without it, the EMA restarts as a copy
+  of the loaded student.
 
 ## Experiment arms
 
@@ -120,8 +154,11 @@ The GPU-only paths (`--blocks_to_swap`, `--unsloth_offload_checkpointing`, `--co
   modulation; the paper does not cover this case).
 - `--ip_noise_gamma` and `--dim_from_weights` are not supported: they are rejected at startup by an assertion that
   names the flag and the reason.
-- `--fused_kernels` is rejected at startup: it replaces the per-token block forward that Self-Flow installs. Use
-  `--compile`. `--fused_lora` and `--convrot_bucket_autotune` are untested with Self-Flow.
+- `--fused_kernels` is supported: the trainer installs a fused block forward that takes the two-level modulation
+  (`self_flow/moss_image_fused.py`, one extra Triton kernel; CUDA and triton only, not with `--compile`). `--fused_lora`
+  also applies. `--convrot_bucket_autotune` is untested with Self-Flow. Measured on a 19-step probe (RTX 5070 Ti, INT8
+  DiT, batch 4 at 1024, `--blocks_to_swap 26`, `--split_attn`, same batches): `--fused_kernels --fused_lora` against
+  `--compile` took 11.6 s/step against 14.9 and peaked at 11.3 GB of torch memory against 14.0, with the same loss.
 
 ## Code layout
 
