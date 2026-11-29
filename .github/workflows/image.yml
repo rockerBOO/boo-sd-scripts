@@ -1,0 +1,109 @@
+name: image
+
+# One image, built from this repo at a known commit:
+#   ghcr.io/rockerboo/boo-sd-scripts:latest        (+ :<sha>)
+#
+# The stack is whatever `uv.lock` pins, installed on the base image as published. Nothing is
+# upgraded during the build: a training result has to be reproducible, and an image that silently
+# moves torch or transformers versions between builds is how that stops being true.
+#
+# Runpod never builds anything itself; it pulls this tag.
+
+on:
+  push:
+    branches: [main, moss-image-trainer, tdm-extension]
+    paths:
+      - "pyproject.toml"
+      - "uv.lock"
+      - "sd-scripts"
+      - "src/**"
+      - "docker/**"
+      - ".github/workflows/image.yml"
+  workflow_dispatch:
+    inputs:
+      tag_suffix:
+        description: "suffix appended to every pushed tag, so :latest is left alone (e.g. -candidate)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  REGISTRY: ghcr.io
+  # Hardcoded lowercase: registry names must be lowercase and the owner (rockerBOO) is not.
+  # GHCR owner paths are case-insensitive, so this resolves to the same account.
+  IMAGE: ghcr.io/rockerboo/boo-sd-scripts
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      # Provenance: the submodule ref is read here, not in the image. Inside the image
+      # sd-scripts/.git is a gitfile pointing outside the submodule directory, so it cannot exist.
+      - name: Record sd-scripts ref
+        id: sd
+        run: |
+          git -C sd-scripts log -1 --format='%h %s'
+          echo "version=$(git -C sd-scripts describe --tags --always)" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/Dockerfile
+          push: true
+          tags: |
+            ${{ env.IMAGE }}:latest${{ inputs.tag_suffix }}
+            ${{ env.IMAGE }}:${{ github.sha }}${{ inputs.tag_suffix }}
+          build-args: |
+            CUDA_EXTRA=cu130
+            SD_SCRIPTS_VERSION=${{ steps.sd.outputs.version }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          provenance: true
+          sbom: true
+
+  # The Serverless variant (.runpod/Dockerfile): the image above plus handler.py and the runpod SDK.
+  # Built on every push so the worker path cannot rot unnoticed, and thin (one layer, seconds) because
+  # it consumes the tag the build job just pushed. Pods use the image above and never touch this one.
+  worker:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push worker image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: .runpod/Dockerfile
+          push: true
+          tags: |
+            ${{ env.IMAGE }}:worker${{ inputs.tag_suffix }}
+            ${{ env.IMAGE }}:${{ github.sha }}-worker${{ inputs.tag_suffix }}
+          build-args: |
+            BASE=${{ env.IMAGE }}:latest${{ inputs.tag_suffix }}
+          cache-from: type=gha,scope=worker
+          cache-to: type=gha,mode=max,scope=worker

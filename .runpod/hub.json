@@ -1,0 +1,41 @@
+{
+  "title": "MOSS-Image LoRA trainer",
+  "description": "Trains a MOSS-Image LoRA from a dataset and a TOML config inside a pinned image (torch 2.14.1+cu130, sd-scripts v0.12.2). Same trainer code as the pod workflow, wrapped in a Serverless handler: submit a config + dataset config, get back the checkpoint paths.",
+  "type": "serverless",
+  "category": "image",
+  "config": {
+    "runsOn": "GPU",
+    "containerDiskInGb": 60,
+    "gpuCount": 1,
+    "gpuIds": "ADA_48_PRO,AMPERE_48",
+    "env": [
+      {
+        "key": "HF_HOME",
+        "value": "/workspace/.cache/huggingface"
+      },
+      {
+        "key": "MODELS_DIR",
+        "input": {
+          "name": "Models directory",
+          "type": "string",
+          "description": "Directory holding diffusion_models/moss_image_sft_bf16.safetensors, text_encoders/qwen3.5_9b_bf16.safetensors and vae/flux2-vae.safetensors (~30GB, so a network volume is the practical choice).",
+          "default": "/workspace/models",
+          "advanced": false
+        }
+      },
+      {
+        "key": "WANDB_MODE",
+        "input": {
+          "name": "wandb mode",
+          "type": "string",
+          "description": "offline keeps training independent of a wandb API key; online needs one in the pod environment.",
+          "options": [
+            { "label": "Offline", "value": "offline" },
+            { "label": "Online", "value": "online" }
+          ],
+          "default": "offline"
+        }
+      }
+    ]
+  }
+}
