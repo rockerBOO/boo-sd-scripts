@@ -71,7 +71,7 @@ def main():
 
     loss_a, ga = grads("bf16")
     loss_b, gb = grads("int8")
-    loss_c, gc = grads("bf16")  # run-to-run floor of the reference mode
+    _loss_c, gc = grads("bf16")  # run-to-run floor of the reference mode
     print(f"{args.blocks} blocks, {N + T} tokens, batch {B}; loss bf16 {loss_a:.6f} int8 {loss_b:.6f}")
     print("cosine similarity / norm ratio of LoRA-up gradients vs the bf16 backward (block 0 is farthest from the loss)")
     print(f"{'block':>5}  {'int8 cos':>9} {'int8 norm':>10}   {'bf16 rerun cos':>14}")
