@@ -275,17 +275,45 @@ compiled code is actually what runs under gradient checkpointing and block swap.
 (plain bf16 linears, no checkpointing) had compile 24% faster than eager, so the gap is in how training uses it.
 `--fused_lora` gives about 9% on top of compile.
 
-Likely cause, found by reading the code, not yet confirmed by a run: gradient checkpointing. sd-scripts compiles each
-block (`blocks[i] = torch.compile(block)`), and the block's `forward` passes `self._forward` to
-`torch.utils.checkpoint.checkpoint`. In torch 2.14 that function is decorated with `@torch._disable_dynamo`
-("TorchDynamo does not trigger again on the frames created by utils.checkpoint innards"), so everything under it, which
-is the whole block body, runs eagerly. No `--compile_*` option changes this; the options only matter when gradient
-checkpointing is off. Two ways to confirm: run `--compile` without `--gradient_checkpointing` (at a batch size that
-fits), or compile `block._forward` itself in this trainer so the compiled function is what the checkpoint calls.
+### Why `--compile` did nothing, and `--compile_inner_forward`
+
+sd-scripts compiles each block (`blocks[i] = torch.compile(block)`), and the block's `forward` passes `self._forward`
+to `torch.utils.checkpoint.checkpoint`. That function is decorated with `@torch._disable_dynamo` ("TorchDynamo does not
+trigger again on the frames created by utils.checkpoint innards").
+
+First guess, wrong in general: that a checkpoint always stops compilation. A CPU probe showed torch 2.14 tracing
+through a checkpoint as a higher-order op (`tag_activation_checkpoint` with a `wrap_body` subgraph). It only fails when
+the body contains code excluded from compilation, and sd-scripts wraps every Linear's forward in
+`torch._dynamo.disable()` when the model is ConvRot INT8 or uses block swap. The trace then breaks at the checkpoint
+call, the checkpoint runs with dynamo disabled, and the block body is eager. `tests/moss_image/test_compile_inner.py`
+reproduces both halves on CPU.
+
+Confirmed on the real model with `TORCH_LOGS=graph_breaks,recompiles` (4 steps): stock `--compile` compiles only
+`forward` and `_checkpointed_forward`, with a graph break at the checkpoint call and no frames from `_forward`.
+
+`--compile_inner_forward` (`compile_inner.py`) compiles `block._forward` itself. The log then shows `_forward` and the
+attention code compiled in pieces (resume functions at each excluded Linear), about 65 recompiles over 30 steps as
+bucket and caption sizes change, never reaching the cache limit of 32 per function.
+
+| Arm (all with bucket autotune) | s/step (total / 30) | s/step, steps 16-30 | Peak VRAM | Tensor pipe | DRAM active |
+|---|---|---|---|---|---|
+| compile | 8.25 | 8.60 | 14.39 GB | 22.7% | 57.4% |
+| compile + inner forward | 7.40 | 6.60 | 12.89 GB | 26.1% | 38.5% |
+| compile + inner forward + fused LoRA | 5.63 | 5.40 | 12.31 GB | 34.2% | 35.7% |
+| fused kernels + fused LoRA | 5.03, 5.19 | 5.13 | 12.05 GB | 37.8% | 38.7% |
+
+- With the fix, compile + fused LoRA is within about 5% of the fused kernels on steady-state steps and 8 to 12% behind
+  over the 30-step run, which includes compile warm-up.
+- Fused LoRA matters more under compile than expected: 6.6 to 5.4 s/step. Not investigated why (the stock LoRA forward
+  may add graph breaks or recompiles).
+- Compile's VRAM saving (1.5 to 2.1 GB) is close to the fused kernels' (2.3 GB).
+- Power in the compile + inner forward arm averaged 236 W against about 300 W elsewhere; with 15 samples this may be
+  noise or time spent compiling on the CPU.
 
 ## Open items
 
-- Confirm that gradient checkpointing is why `--compile` gives nothing here, and measure compile with that fixed.
+- `--compile_inner_forward` on a long run: total recompiles, and whether any function reaches the cache limit.
+- Why fused LoRA gives 18% under compile.
 - The bucketed arms were not run on the RTX 5070 Ti.
 - Persist the bucketed autotune table to disk (saves an estimated 5 to 15 s per run, not per step).
 - Quality check of `--convrot_int8_bwd int8` on a longer run (30 steps only shows equal loss).

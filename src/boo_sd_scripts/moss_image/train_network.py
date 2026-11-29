@@ -21,6 +21,11 @@ def add_fused_arguments(parser) -> None:
         " fused Triton kernels. CUDA and triton required. Not compatible with --compile.",
     )
     parser.add_argument(
+        "--compile_inner_forward",
+        action="store_true",
+        help="With --compile: also compile each DiT block's _forward, the function that gradient checkpointing calls.",
+    )
+    parser.add_argument(
         "--convrot_bucket_autotune",
         action="store_true",
         help="ConvRot INT8 model: autotune the int8 GEMM once per power-of-two range of rows instead of once per exact"
@@ -66,7 +71,14 @@ class BooMossImageNetworkTrainer(MossImageNetworkTrainer):
             loras = [lora for lora in getattr(self._fused_network, "unet_loras", []) if hasattr(lora, "org_forward")]
             fused = sum(fused_lora.fuse_lora_module(lora) for lora in loras)
             logger.info(f"fused LoRA forward enabled on {fused} of {len(loras)} DiT LoRA modules")
-        return super().prepare_unet_with_accelerator(args, accelerator, unet)
+        model = super().prepare_unet_with_accelerator(args, accelerator, unet)
+        if args.compile and args.compile_inner_forward:
+            from boo_sd_scripts.moss_image.compile_inner import compile_inner_forward
+
+            dynamic = {None: None, "true": True, "false": False, "auto": None}[args.compile_dynamic]
+            count = compile_inner_forward(accelerator.unwrap_model(model).layers, args.compile_backend, args.compile_mode, dynamic)
+            logger.info(f"compiled _forward of {count} DiT blocks (the function gradient checkpointing calls)")
+        return model
 
     def all_reduce_network(self, accelerator, network):
         # Called right after backward and before clipping, so the norms are pre-clip.
