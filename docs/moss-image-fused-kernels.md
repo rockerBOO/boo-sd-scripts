@@ -97,8 +97,10 @@ Related options that already exist in sd-scripts:
 `--compile` and `--fused_kernels` cannot be used together, so it is one or the other. In this setup `--compile` made
 no measurable difference on the RTX 5080: the same time per step as normal (11.0 s on steps 16 to 30 for both, 8.6 s
 for both with the autotune fix), the same VRAM and the same hardware counters. On the RTX 5070 Ti it was within 2%.
-Why it does nothing here has not been investigated (sd-scripts excludes the Linear layers from compilation for this
-model, and the runs use gradient checkpointing and block swap). Fused kernels halve the step time on the same card.
+The likely reason is gradient checkpointing: PyTorch switches the compiler off for everything that runs inside a
+checkpoint, which with `--gradient_checkpointing` is the whole block, so the compiled code is never used. This comes
+from reading the code and is not yet confirmed by a run; `--compile` may well help when gradient checkpointing is off.
+Fused kernels halve the step time on the same card with gradient checkpointing on.
 `--fused_lora` and `--convrot_bucket_autotune` both work with `--compile` if you prefer to stay on it.
 
 ## Limits

@@ -275,9 +275,17 @@ compiled code is actually what runs under gradient checkpointing and block swap.
 (plain bf16 linears, no checkpointing) had compile 24% faster than eager, so the gap is in how training uses it.
 `--fused_lora` gives about 9% on top of compile.
 
+Likely cause, found by reading the code, not yet confirmed by a run: gradient checkpointing. sd-scripts compiles each
+block (`blocks[i] = torch.compile(block)`), and the block's `forward` passes `self._forward` to
+`torch.utils.checkpoint.checkpoint`. In torch 2.14 that function is decorated with `@torch._disable_dynamo`
+("TorchDynamo does not trigger again on the frames created by utils.checkpoint innards"), so everything under it, which
+is the whole block body, runs eagerly. No `--compile_*` option changes this; the options only matter when gradient
+checkpointing is off. Two ways to confirm: run `--compile` without `--gradient_checkpointing` (at a batch size that
+fits), or compile `block._forward` itself in this trainer so the compiled function is what the checkpoint calls.
+
 ## Open items
 
-- Why `--compile` gives nothing in real training here.
+- Confirm that gradient checkpointing is why `--compile` gives nothing here, and measure compile with that fixed.
 - The bucketed arms were not run on the RTX 5070 Ti.
 - Persist the bucketed autotune table to disk (saves an estimated 5 to 15 s per run, not per step).
 - Quality check of `--convrot_int8_bwd int8` on a longer run (30 steps only shows equal loss).
