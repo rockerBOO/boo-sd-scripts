@@ -29,10 +29,6 @@ def validate_self_flow_args(args) -> None:
     assert not getattr(args, "ip_noise_gamma", None), (
         "--ip_noise_gamma is not supported by Self-Flow training (the mixed-noise input is built without it)"
     )
-    assert not getattr(args, "fused_kernels", False), (
-        "--fused_kernels is not supported by Self-Flow training: it replaces the per-token block forward that Self-Flow"
-        " installs (use --compile instead)"
-    )
     assert not (args.self_flow_second_timestep_gap is not None and args.weighting_scheme == "sigma_sqrt"), (
         "--self_flow_second_timestep_gap is not supported with --weighting_scheme sigma_sqrt: the gap arm can put tokens at"
         " sigma 0, where the sigma**-2 weight is infinite"
@@ -82,7 +78,13 @@ class MossImageSelfFlowTrainer(BooMossImageNetworkTrainer):
     def prepare_unet_with_accelerator(self, args, accelerator, unet):
         # Before super(): upstream compiles the blocks there (--compile), and the compiled graph must hold the patch.
         install_per_token_blocks(unet)
-        return super().prepare_unet_with_accelerator(args, accelerator, unet)
+        prepared = super().prepare_unet_with_accelerator(args, accelerator, unet)
+        if getattr(args, "fused_kernels", False):
+            # super() installed the plain fused forward, which only takes one modulation per sample
+            from boo_sd_scripts.self_flow import moss_image_fused
+
+            moss_image_fused.install_fused_per_token_blocks(unet)
+        return prepared
 
     def _ready_network(self, accelerator, network) -> SelfFlowNetwork:
         """The unwrapped network with its EMA started (after --network_weights were loaded) and up to date."""
