@@ -1,3 +1,4 @@
+import argparse
 import re
 
 import pytest
@@ -47,5 +48,5 @@ def _with_grad(value):
 
 
 def test_block_regex_needs_one_group():
-    with pytest.raises(Exception):
+    with pytest.raises(argparse.ArgumentTypeError):
         grad_metrics._block_regex_type("_layers_\\d+_")
