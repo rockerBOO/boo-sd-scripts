@@ -255,10 +255,30 @@ points as noise). J/step = mean power x s/step.
 - Energy per step falls with time per step: about half of stock for fused + bucket autotune.
 - `pcieRxBytes` in these files is a running counter, not a rate; it is not compared here.
 
+### `--compile` on the RTX 5080
+
+Run after a pod restart (environment rebuilt from the lockfile, same torch and triton). Control: fused + bucket
+autotune again, 5.19 s/step against 5.03 before the restart.
+
+| Arm | s/step (total / 30) | s/step, steps 16-30 | Peak VRAM | Tensor pipe | DRAM active |
+|---|---|---|---|---|---|
+| eager | 10.36 | 11.00 | 14.39 GB | 27.5% | 49.3% |
+| compile | 10.47 | 11.00 | 14.39 GB | 27.5% | 49.2% |
+| eager + bucket autotune | 8.21 | 8.60 | 14.39 GB | 22.7% | 57.4% |
+| compile + bucket autotune | 8.25 | 8.60 | 14.39 GB | 22.7% | 57.4% |
+| compile + fused LoRA + bucket autotune | 7.52 | 7.80 | 14.35 GB | 25.0% | 54.5% |
+| fused + bucket autotune | 5.19 | 5.13 | 12.05 GB | 37.8% | 38.7% |
+
+`--compile` is indistinguishable from eager here in time, memory and hardware counters. The log shows the blocks being
+compiled with the inductor backend and "Disabling Linear layers from torch.compile". Not investigated: whether the
+compiled code is actually what runs under gradient checkpointing and block swap. The earlier single-block benchmark
+(plain bf16 linears, no checkpointing) had compile 24% faster than eager, so the gap is in how training uses it.
+`--fused_lora` gives about 9% on top of compile.
+
 ## Open items
 
-- `--compile` was not run on the RTX 5080, and the bucketed arms were not run on the RTX 5070 Ti, so no single card has
-  the full normal / compile / fused / bucketed comparison yet.
+- Why `--compile` gives nothing in real training here.
+- The bucketed arms were not run on the RTX 5070 Ti.
 - Persist the bucketed autotune table to disk (saves an estimated 5 to 15 s per run, not per step).
 - Quality check of `--convrot_int8_bwd int8` on a longer run (30 steps only shows equal loss).
 - Why the fused gain in training exceeds the block benchmark.

@@ -21,7 +21,10 @@ RTX 5080 (16 GB):
 | Setup | Flags | s/step | vs normal | Peak VRAM |
 |---|---|---|---|---|
 | Normal | none | 10.36 | | 14.4 GB |
+| Compile | `--compile` | 10.47 | +1% | 14.4 GB |
 | Normal + autotune fix | `--convrot_bucket_autotune` | 8.21 | -21% | 14.4 GB |
+| Compile + autotune fix | `--compile --convrot_bucket_autotune` | 8.25 | -20% | 14.4 GB |
+| Compile + fused LoRA + autotune fix | `--compile --fused_lora --convrot_bucket_autotune` | 7.52 | -27% | 14.4 GB |
 | Fused | `--fused_kernels --fused_lora` | 7.18 | -31% | 12.1 GB |
 | **Fused + autotune fix (recommended)** | `--fused_kernels --fused_lora --convrot_bucket_autotune` | **5.03** | **-51%** | 12.1 GB |
 | Fused + autotune fix + int8 backward | the above plus `--convrot_int8_bwd int8` | 4.63 | -55% | 12.1 GB |
@@ -35,9 +38,8 @@ RTX 5070 Ti (16 GB), measured before the autotune fix existed:
 | Compile + fused LoRA | `--compile --fused_lora` | 11.2 | -9% | 15.4 GB |
 | Fused | `--fused_kernels --fused_lora` | 8.3 | -32% | 13.0 GB |
 
-Not measured yet: `--compile` on the RTX 5080, and the autotune fix on the RTX 5070 Ti. `--compile` pays its
-compilation inside these 30 steps; on steady-state steps it was about 7% faster than normal, against 36% for fused.
-All numbers are single 30-step runs.
+Not measured yet: the autotune fix on the RTX 5070 Ti. All numbers are single 30-step runs, except the recommended
+row, which was run twice (5.03 and 5.19).
 
 ## Why it is faster
 
@@ -92,10 +94,12 @@ Related options that already exist in sd-scripts:
 
 ## Compared with `--compile`
 
-`--compile` and `--fused_kernels` cannot be used together, so it is one or the other. In these runs compile gave a
-small gain (about 7% on steady-state steps) and paid a compilation delay at the start; fused kernels gave about 36%
-with no warm-up beyond the first step and lower VRAM. `--fused_lora` and `--convrot_bucket_autotune` both work with
-`--compile` if you prefer to stay on it.
+`--compile` and `--fused_kernels` cannot be used together, so it is one or the other. In this setup `--compile` made
+no measurable difference on the RTX 5080: the same time per step as normal (11.0 s on steps 16 to 30 for both, 8.6 s
+for both with the autotune fix), the same VRAM and the same hardware counters. On the RTX 5070 Ti it was within 2%.
+Why it does nothing here has not been investigated (sd-scripts excludes the Linear layers from compilation for this
+model, and the runs use gradient checkpointing and block swap). Fused kernels halve the step time on the same card.
+`--fused_lora` and `--convrot_bucket_autotune` both work with `--compile` if you prefer to stay on it.
 
 ## Limits
 
